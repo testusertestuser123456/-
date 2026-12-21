@@ -1,0 +1,67 @@
+A＝フロント（10.0.0.1）、B＝バックエンド（10.0.0.2）として進めます
+
+インストールと鍵の作成（A・B両方）
+
+sudo apt update && sudo apt install -y wireguard
+sudo sh -c 'umask 077; wg genkey > /etc/wireguard/private.key'
+sudo sh -c 'wg pubkey < /etc/wireguard/private.key > /etc/wireguard/public.key'
+sudo cat /etc/wireguard/public.key
+
+最後に表示される公開鍵を、A・Bそれぞれメモします。秘密鍵（private.key）は、そのサーバーから外に出しません。
+
+
+Bの設定　バックエンド
+<Aの公開鍵> と <AのIP> を置き換えて実行します。秘密鍵は自動で入ります
+
+sudo tee /etc/wireguard/wg0.conf > /dev/null <<EOF
+[Interface]
+Address = 10.0.0.2/24
+ListenPort = 51820
+PrivateKey = $(sudo cat /etc/wireguard/private.key)
+
+[Peer]
+PublicKey = <Aの公開鍵>
+AllowedIPs = 10.0.0.1/32
+EOF
+
+sudo chmod 600 /etc/wireguard/wg0.conf
+sudo ufw allow from <AのIP> to any port 51820 proto udp
+sudo systemctl enable --now wg-quick@wg0
+
+
+Aの設定　フロント
+
+sudo tee /etc/wireguard/wg0.conf > /dev/null <<EOF
+[Interface]
+Address = 10.0.0.1/24
+PrivateKey = $(sudo cat /etc/wireguard/private.key)
+
+[Peer]
+PublicKey = <Bの公開鍵>
+Endpoint = <BのIP>:51820
+AllowedIPs = 10.0.0.2/32
+PersistentKeepalive = 25
+EOF
+
+sudo chmod 600 /etc/wireguard/wg0.conf
+sudo systemctl enable --now wg-quick@wg0
+
+
+点検
+# A・B両方：起動しているか
+systemctl status wg-quick@wg0 --no-pager
+ip -br addr show wg0
+
+# Aから
+ping -c 4 10.0.0.2
+
+# A・B両方：つながっているか
+sudo wg show
+
+ping に返事があり、wg show に latest handshake: 〇 seconds ago が出れば成功です。wg0 の状態が UNKNOWN と出るのは正常です。
+5. つながらないとき
+起動に失敗：sudo journalctl -u wg-quick@wg0 -n 30 --no-pager でエラーを確認
+handshakeが出ない：公開鍵の入れ違い（相手の鍵を書く）、BのIP、UDP 51820の開放を確認
+handshakeは出るがpingが通らない：AllowedIPs と Address を確認
+設定を直したら sudo systemctl restart wg-quick@wg0 で反映します。
+注意： 既存のネットワークが 10.0.0.x を使っていると衝突します。先に ip -br addr で確認し、使われていたら 10.8.0.1 / 10.8.0.2 などに変えてください。
