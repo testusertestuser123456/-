@@ -117,3 +117,96 @@ sudo docker run --rm -p 10.0.0.2:443:80 traefik/whoami
 # 端末から（A自身からは確認できません）
 curl http://example.com:443/foo/bar
 
+
+
+バックエンド
+
+
+Aが流すのは443だけなので、入口は両方とも443です。80はBのNginxの内部だけで使います。
+
+A → B:443（Nginx）
+     ├ /basic/   → 443側のボリューム（認証あり）
+     └ /nobasic/ → 内部の80 → 80側のボリューム（認証なし）
+
+
+フォルダとテストページ（以下すべてBで）
+テスト用の whoami は Ctrl+C で止めておきます。
+
+mkdir -p ~/web/{conf.d,certs,auth,html/basic,html/nobasic}
+cd ~/web
+echo "basic OK" > html/basic/index.html
+echo "nobasic OK" > html/nobasic/index.html
+
+
+証明書（自己署名）とパスワード
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout certs/privkey.pem -out certs/fullchain.pem \
+  -subj "/CN=example.com" -addext "subjectAltName=DNS:example.com"
+
+sudo apt install -y apache2-utils
+htpasswd -c auth/.htpasswd user1
+
+Nginxの設定
+cat > conf.d/default.conf <<'EOF'
+server {
+    listen 443 ssl;
+    server_name example.com;
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+
+    location = /basic   { return 301 /basic/; }
+    location = /nobasic { return 301 /nobasic/; }
+
+    location /basic/ {
+        auth_basic "Login";
+        auth_basic_user_file /etc/nginx/auth/.htpasswd;
+        root /var/www;
+    }
+    location /nobasic/ {
+        proxy_pass http://127.0.0.1:80;
+        proxy_set_header Host $host;
+    }
+    location / { return 404; }
+}
+
+server {
+    listen 80;
+    absolute_redirect off;
+    location /nobasic/ { root /var/www; }
+    location / { return 404; }
+}
+EOF
+
+cat > compose.yaml <<'EOF'
+services:
+  nginx:
+    image: nginx:alpine
+    restart: unless-stopped
+    ports:
+      - "10.0.0.2:443:443"
+    volumes:
+      - ./conf.d:/etc/nginx/conf.d:ro
+      - ./certs:/etc/nginx/certs:ro
+      - ./auth:/etc/nginx/auth:ro
+      - ./html/basic:/var/www/basic:ro
+      - ./html/nobasic:/var/www/nobasic:ro
+EOF
+
+
+起動
+再起動時に、wgがDockerより先に立ち上がるようにしてから起動します。
+
+sudo mkdir -p /etc/systemd/system/docker.service.d
+printf '[Unit]\nWants=wg-quick@wg0.service\nAfter=wg-quick@wg0.service\n' | \
+  sudo tee /etc/systemd/system/docker.service.d/wg.conf
+sudo systemctl daemon-reload
+
+sudo docker compose up -d
+sudo docker compose exec nginx nginx -t
+
+確認（hostsを設定した端末から）
+curl -k https://example.com/nobasic/          # nobasic OK
+curl -k https://example.com/basic/            # 401
+curl -k -u user1 https://example.com/basic/   # パスワード入力後 basic OK
+curl -k -u 'user1:パスワード' https://example.com/basic/
+
