@@ -65,3 +65,55 @@ handshakeが出ない：公開鍵の入れ違い（相手の鍵を書く）、B�
 handshakeは出るがpingが通らない：AllowedIPs と Address を確認
 設定を直したら sudo systemctl restart wg-quick@wg0 で反映します。
 注意： 既存のネットワークが 10.0.0.x を使っていると衝突します。先に ip -br addr で確認し、使われていたら 10.8.0.1 / 10.8.0.2 などに変えてください。
+
+
+
+
+フロントの設定
+
+転送を有効化
+echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-forward.conf
+sudo sysctl --system
+
+外側のインターフェース名を確認
+ip route show default
+
+dev の後ろの名前です（例: eth0、ens3）。以下の eth0 はこの名前に置き換えてください。
+
+
+ wgを止めて設定を開く
+sudo systemctl stop wg-quick@wg0
+sudo nano /etc/wireguard/wg0.conf
+
+前回は「追記してrestart」と書きましたが、停止時にエラーが出ることがあるので、先に止めるのが確実です。
+
+
+ [Interface] の中（[Peer] より上）に4行追加
+PostUp = iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 443 -j DNAT --to-destination 10.0.0.2:443
+PostUp = iptables -t nat -A POSTROUTING -o wg0 -p tcp -d 10.0.0.2 --dport 443 -j MASQUERADE
+PostDown = iptables -t nat -D PREROUTING -i eth0 -p tcp --dport 443 -j DNAT --to-destination 10.0.0.2:443
+PostDown = iptables -t nat -D POSTROUTING -o wg0 -p tcp -d 10.0.0.2 --dport 443 -j MASQUERADE
+
+
+ufwを設定して起動
+sudo ufw allow 22/tcp    # SSHの締め出し防止（ポート変更済みなら合わせる）
+sudo ufw route allow in on eth0 out on wg0 to 10.0.0.2 port 443 proto tcp
+sudo ufw enable
+sudo systemctl start wg-quick@wg0
+
+点検
+sysctl net.ipv4.ip_forward             # = 1
+sudo iptables -t nat -S | grep 443     # DNATとMASQUERADEの2行
+ping -c 4 10.0.0.2
+　
+
+端末のhostsに追加
+<AのIP> example.com
+
+通しの確認
+# B（Dockerが必要）
+sudo docker run --rm -p 10.0.0.2:443:80 traefik/whoami
+
+# 端末から（A自身からは確認できません）
+curl http://example.com:443/foo/bar
+
