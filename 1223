@@ -142,3 +142,33 @@ dockerd > /var/log/dockerd.log 2>&1 &
 for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
 echo "$(hostname): ssh + docker ready"
 exec sleep infinity
+
+
+setup.sh
+
+#!/bin/sh
+# 初回セットアップ：labユーザのパスワードとSSH共通鍵を用意して6台を起動
+# 使い方: sudo ./setup.sh
+set -e
+cd "$(dirname "$0")"
+OWNER=${SUDO_USER:-$(id -un)}
+if [ ! -f .env ]; then
+  echo "LAB_PASSWORD=$(head -c 12 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 12)" > .env
+  chmod 600 .env; chown "$OWNER" .env
+fi
+if [ ! -f ssh/id_ed25519 ]; then
+  mkdir -p ssh
+  ssh-keygen -t ed25519 -N "" -C "lab6" -f ssh/id_ed25519 >/dev/null
+  chmod 600 ssh/id_ed25519; chmod 644 ssh/id_ed25519.pub
+  chown -R "$OWNER" ssh          # Ubuntuの自分のユーザで ssh -i に使えるように
+fi
+docker compose up -d --build
+echo
+echo "== 6台 =="
+for i in 1 2 3 4 5 6; do echo "  srv$i  192.168.110.1$i   ssh lab@192.168.110.1$i   （他のPCから: ssh -p 221$i lab@<UbuntuのIP>）"; done
+echo "  labのパスワード: $(cut -d= -f2 .env)   （.env に保存）"
+echo "  鍵でログイン:   ssh -i ssh/id_ed25519 lab@192.168.110.11"
+echo
+echo "次: sudo ./check.sh"
+
+
