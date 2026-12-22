@@ -242,6 +242,22 @@ echo "direct" | nc -w 2 192.168.110.13 8080
 届きません。バックは、トンネル経由のフロントからしか受け付けないためです。
 
 
-
+① mangle の素通しルール（3-3）
+古いのを消す:
+sudo iptables -t mangle -D PREROUTING -i eth0 -p tcp --syn -m multiport --dports 80,443,8080,8443 -m recent --name AUTH --rcheck --seconds 90 -j RETURN
+新しいのを先頭に入れる:
+sudo iptables -t mangle -I PREROUTING 1 -i eth0 -p tcp --syn -m multiport --dports 80,443,8080,8443 -m recent --name AUTH --update --seconds 90 -j RETURN
+② nat の転送ルール（3-4）
+古いのを消す:
+sudo iptables -t nat -D PREROUTING -i eth0 -p tcp -m multiport --dports 80,443,8080,8443 -m recent --name AUTH --rcheck --seconds 90 -j DNAT --to-destination 10.66.66.2
+新しいのを先頭に入れる:
+sudo iptables -t nat -I PREROUTING 1 -i eth0 -p tcp -m multiport --dports 80,443,8080,8443 -m recent --name AUTH --update --seconds 90 -j DNAT --to-destination 10.66.66.2
+消すコマンド（-D）は、入れたときとまったく同じ文字（--rcheck のまま）にするのがコツです。1文字でも違うと「該当なし」と言われて消せません。
+確認
+sudo iptables -t mangle -S PREROUTING | grep AUTH
+sudo iptables -t nat -S PREROUTING | grep AUTH
+どちらも --update になっていて、--rcheck の行が残っていなければ成功です。
+もっと簡単な方法
+手で消すのが面倒なら、全部まっさらにしてやり直すのが確実です。
 
 
