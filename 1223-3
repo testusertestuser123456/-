@@ -122,4 +122,126 @@ sudo iptables -P INPUT DROP
 
 
 ポートノックの判定（mangle）
+recent という機能で、送信元の IP ごとに「今何回目まで正しくたたいたか」を記録します。
+記録の名前
+意味
+T
+1回目をたたいた時刻（60秒の制限に使う）
+S1〜S5
+何回目まで正しく来たか
+AUTH
+ノック成功（90秒間有効）
+
+
+
+sudo iptables -t mangle -N KNOCK
+sudo iptables -t mangle -N KNOCK_START
+sudo iptables -t mangle -N KNOCK_RESET
+ノック用の部屋（チェーン）を3つ作ります。KNOCK が判定、KNOCK_START が最初からやり直し、KNOCK_RESET が失敗時のリセットです。
+
+
+sudo iptables -t mangle -A PREROUTING -i eth0 -p tcp --syn -m multiport --dports 80,443,8080,8443 -m recent --name AUTH --rcheck --seconds 90 -j RETURN
+ノックに成功してから 90 秒以内の人が、4 つのポートに接続しに来たら、判定せずにそのまま通します。
+sudo iptables -t mangle -A PREROUTING -i eth0 -p tcp --syn -j KNOCK
+それ以外の新しい接続（--syn は接続を始める最初のパケット）は、すべてノックとして判定に回します。
+
+
+判定（6回目から逆順に書きます）
+上から順に見て、最初に当てはまったものだけが実行されます。逆順に書くことで、「今何回目か」を正しく判定できます。
+sudo iptables -t mangle -A KNOCK -p tcp --dport 80  -m recent --name T --rcheck --seconds 60 -m recent --name S5 --remove -m recent --name T --remove -m recent --name AUTH --set -j DROP
+**6回目（80）**です。60秒以内で、5回目まで済んでいれば成功です。AUTH に登録します。
+
+sudo iptables -t mangle -A KNOCK -p tcp --dport 53  -m recent --name T --rcheck --seconds 60 -m recent --name S4 --remove -m recent --name S5 --set -j DROP
+**5回目（53）**です。4回目まで済んでいれば、5回目まで来たと記録します。
+
+sudo iptables -t mangle -A KNOCK -p tcp --dport 443 -m recent --name T --rcheck --seconds 60 -m recent --name S3 --remove -m recent --name S4 --set -j DROP
+sudo iptables -t mangle -A KNOCK -p tcp --dport 80  -m recent --name T --rcheck --seconds 60 -m recent --name S2 --remove -m recent --name S3 --set -j DROP
+sudo iptables -t mangle -A KNOCK -p tcp --dport 443 -m recent --name T --rcheck --seconds 60 -m recent --name S1 --remove -m recent --name S2 --set -j DROP
+4回目（443）、3回目（80）、2回目（443）も同じ形です。
+--rcheck --seconds 60：1回目から60秒以内かを確かめます。
+--remove：前の段階の記録があれば、消して当てはまります。
+--set：次の段階を記録します。
+-j DROP：ノックのパケット自体は捨てます。そのため、外から見るとポートは閉じたままです。
+
+sudo iptables -t mangle -A KNOCK -p tcp --dport 80 -j KNOCK_START
+sudo iptables -t mangle -A KNOCK -j KNOCK_RESET
+1行目：上のどれにも当てはまらない 80 番は、1回目として最初からやり直します。
+2行目：それ以外（順番違い、時間切れ）はリセットします。
+
+
+for s in S1 S2 S3 S4 S5 T; do
+  sudo iptables -t mangle -A KNOCK_START -m recent --name $s --remove
+  sudo iptables -t mangle -A KNOCK_RESET -m recent --name $s --remove
+done
+sudo iptables -t mangle -A KNOCK_START -m recent --name S1 --set -m recent --name T --set -j DROP
+sudo iptables -t mangle -A KNOCK_RESET -j DROP
+KNOCK_START：途中の記録を全部消して、「1回目済み」と「開始時刻」を記録します。
+KNOCK_RESET：記録を全部消して、パケットを捨てます。
+
+
+ノック成功者の通信をバックへ流す（nat）
+
+sudo iptables -t nat -I PREROUTING 1 -i eth0 -p tcp -m multiport --dports 80,443,8080,8443 -m recent --name AUTH --rcheck --seconds 90 -j DNAT --to-destination 10.66.66.2
+**DNAT（宛先の書き換え）**です。ノック成功者が 4 つのポートに来たら、宛先をバックのトンネル IP に書き換えます。ポート番号は書いていないので、同じ番号のまま流れます（8080 なら 8080 へ）。宛先が 10.66.66.2 になるので、自動的に WireGuard に入ります。
+
+
+sudo iptables -t nat -I POSTROUTING 1 -o wg0 -j MASQUERADE
+**MASQUERADE（送信元の書き換え）**です。トンネルに出すときに、送信元をフロントのトンネル IP（10.66.66.1）に変えます。そのため、バックの nc には「10.66.66.1 から来た」と表示されます。
+
+
+書き換えた通信だけトンネルへ通す（FORWARD）
+sudo iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+sudo iptables -I FORWARD 2 -i eth0 -o wg0 -d 10.66.66.2 -p tcp -m multiport --dports 80,443,8080,8443 -m conntrack --ctstate DNAT -j ACCEPT
+返事は通します。
+上で宛先を書き換えた通信だけを、トンネルへ通します。
+-I（先頭に挿入）を使っているのは、中で動いている Docker が FORWARD を「基本拒否」にしているためです。それより前に置く必要があります。
+入ったか確認
+sudo iptables -t mangle -L KNOCK -n --line-numbers
+7 行表示されれば OK です。
+
+
+ノックの道具を入れる
+[srv1]
+sudo apt update && sudo apt install -y hping3
+hping3 は、パケットを1発だけ送れる道具です。curl や nc でノックすると、返事がないときに自動で送り直すので、それが余計なノックになって順番が狂います。
+4-2. ノック前：届かないことを確認
+[srv1]
+echo "before-knock" | nc -w 2 192.168.110.12 8080
+何も起きずに終わります。バックの tail -f の画面にも、何も表示されません。
+4-3. ノックする
+[srv1]
+for p in 80 443 80 443 53 80; do sudo hping3 -S -c 1 -p $p 192.168.110.12 >/dev/null 2>&1; echo "knock $p"; sleep 0.3; done
+接続開始の合図（SYN）を、各ポートに1発ずつ送ります。6回で10秒ほどかかります。
+[srv2]（成功したか確認）
+cat /proc/net/xt_recent/AUTH
+src=192.168.110.11 が表示されれば、ノック成功です。
+4-4. 90秒以内に 4 つのポートへ送る
+[srv1]
+echo "hello-80"   | nc -w 2 192.168.110.12 80
+echo "hello-443"  | nc -w 2 192.168.110.12 443
+echo "hello-8080" | nc -w 2 192.168.110.12 8080
+echo "hello-8443" | nc -w 2 192.168.110.12 8443
+[srv3] の tail -f の画面に、次のように表示されれば成功です。
+==> /tmp/nc-8080.log <==
+Listening on 0.0.0.0 8080
+Connection received on 10.66.66.1 52344     ← フロントのトンネルIPから来た ＝ WireGuard経由
+hello-8080                                  ← ビクティムが送った文字
+4 つのポートすべてで、10.66.66.1 から hello-〜 が届いていることを確認してください。
+4-5. 90秒過ぎたら閉じることを確認
+[srv1]（ノックから90秒以上たってから）
+echo "after-90s" | nc -w 2 192.168.110.12 8080
+バックには何も届きません。90秒は「新しい接続を受け付ける時間」なので、その間につながった接続は、90秒を過ぎても切れません。
+4-6. 間違った順番では開かないことを確認
+[srv1]
+for p in 80 443 443 80 53 80; do sudo hping3 -S -c 1 -p $p 192.168.110.12 >/dev/null 2>&1; done
+echo "wrong-order" | nc -w 2 192.168.110.12 8080
+バックには何も届きません。
+4-7. バックへ直接は届かないことを確認
+[srv1]
+echo "direct" | nc -w 2 192.168.110.13 8080
+届きません。バックは、トンネル経由のフロントからしか受け付けないためです。
+
+
+
+
 
