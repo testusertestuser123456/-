@@ -1,0 +1,211 @@
+F　受け付ける
+
+80 / 443	誰でも（バックへそのまま流す）
+22（SSH）と ping	バック（WireGuard 経由）とホストだけ
+WireGuard（UDP 51820）	バックだけ
+
+一般ユーザを作る
+
+ランダムな16文字（PASS作成）
+PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16); echo "$PASS"
+
+user追加
+sudo useradd -m -s /bin/bash <user_name>
+
+PASS追加
+echo "$USER:$PASS" | sudo chpasswd
+
+SSH ログインできるユーザを限定
+echo "AllowUsers lab alice" | sudo tee /etc/ssh/sshd_config.d/allow.conf
+sudo kill -HUP $(cat /run/sshd.pid)
+ここに書いたユーザ（lab と alice）以外は、SSH でログインできなくなります
+
+SSH 鍵作成
+SSH をする側でつくる
+ssh-keygen -t ed25519 -f ~/.ssh/*** -N ""
+
+~/.ssh/***：秘密鍵です。自分だけが持ち、絶対に渡しません。
+~/.ssh/***.pub：公開鍵です。ログインしたい相手に置きます。
+-N ""：鍵自体にパスワードをかけない設定です。
+
+公開鍵をおく
+ssh-copy-id -i ~/.ssh/alice_lab.pub alice@192.168.110.12
+ssh-copy-id -i ~/.ssh/alice_lab.pub alice@192.168.110.13
+
+鍵を指定して接続
+ssh -i ~/.ssh/alice_lab alice@192.168.110.12
+
+
+
+WireGuard の導入・鍵・設定・起動
+
+ホストにいれる
+sudo modprobe wireguard
+
+Dockerにいれる
+sudo apt update
+sudo apt install -y wireguard-tools
+
+鍵を作る
+sudo mkdir -p /etc/wireguard && cd /etc/wireguard
+sudo sh -c 'umask 077; wg genkey | tee privatekey | wg pubkey > publickey'
+sudo cat publickey
+
+umask 077：作るファイルを、自分（root）以外は読めないようにします。
+wg genkey：秘密鍵を作ります。
+wg pubkey：秘密鍵から公開鍵を作ります
+
+
+設定ファイルを作る
+
+フロント
+BACK_PUB='ここにバックの公開鍵'
+sudo tee /etc/wireguard/wg0.conf > /dev/null <<EOF
+[Interface]
+Address    = 10.66.66.1/24
+ListenPort = 51820
+PrivateKey = $(sudo cat /etc/wireguard/privatekey)
+
+[Peer]
+PublicKey  = $BACK_PUB
+AllowedIPs = 10.66.66.2/32
+Endpoint   = 192.168.110.13:51820
+PersistentKeepalive = 25
+EOF
+sudo chmod 600 /etc/wireguard/wg0.conf
+
+
+バック
+FRONT_PUB='ここにフロントの公開鍵'
+sudo tee /etc/wireguard/wg0.conf > /dev/null <<EOF
+[Interface]
+Address    = 10.66.66.2/24
+ListenPort = 51820
+PrivateKey = $(sudo cat /etc/wireguard/privatekey)
+
+[Peer]
+PublicKey  = $FRONT_PUB
+AllowedIPs = 10.66.66.1/32
+Endpoint   = 192.168.110.12:51820
+PersistentKeepalive = 25
+EOF
+sudo chmod 600 /etc/wireguard/wg0.conf
+
+項目	意味
+[Interface]	自分の設定
+Address	トンネルの中での自分の住所
+ListenPort	WireGuard が待ち受ける UDP ポート
+PrivateKey	自分の秘密鍵
+[Peer]	相手の設定
+PublicKey	相手の公開鍵
+AllowedIPs	この宛先への通信だけをトンネルに入れる
+Endpoint	相手の実際のIPとポート
+PersistentKeepalive	25秒ごとに合図を送り、接続を保つ
+
+起動
+sudo wg-quick up wg0
+起動します。wg0 という名前の仮想のネットワーク機器ができます。
+
+sudo wg show
+latest handshake が表示されれば、つながっています
+
+止めるときに使用
+sudo wg-quick down wg0
+
+バックで 80 と 443 を受ける準備
+sudo apt install -y nginx ssl-cert
+
+Web サーバの nginx と、お試し用の証明書（snakeoil）を入れます。
+sudo tee /etc/nginx/sites-enabled/default > /dev/null <<'EOF'
+server {
+    listen 80;
+    default_type text/plain;
+    location / { return 200 "BACK :80  from $remote_addr\n"; }
+}
+server {
+    listen 443 ssl;
+    ssl_certificate     /etc/ssl/certs/ssl-cert-snakeoil.pem;
+    ssl_certificate_key /etc/ssl/private/ssl-cert-snakeoil.key;
+    default_type text/plain;
+    location / { return 200 "BACK :443 from $remote_addr\n"; }
+}
+EOF
+sudo nginx
+
+80 番と 443 番で待ち受け、「どのポートで、誰から来たか」を返すだけの設定です。設定を変えたときは sudo nginx -s reload で読み直します
+
+
+iptables（フィルターとナット）
+表（テーブル）	役割
+filter	通す・捨てるを決める（INPUT、FORWARD、OUTPUT）
+nat	宛先や送信元を書き換える（PREROUTING、POSTROUTING）
+
+関所（チェーン）	どの通信が通るか
+INPUT	自分宛てに入ってくる通信
+FORWARD	自分を通り抜けていく通信
+OUTPUT	自分から出ていく通信
+
+
+フロント設定
+filter（INPUT）の設定
+sudo iptables -P INPUT DROP
+入ってくる通信は、基本的にすべて拒否にします。以下で許可したものだけが入れます。
+
+sudo iptables -A INPUT -i lo -j ACCEPT
+自分自身との通信を許可します。
+
+sudo iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+自分から始めた通信の返事を許可します。
+
+sudo iptables -A INPUT -i eth0 -p udp --dport 51820 -s 192.168.110.13 -j ACCEPT
+WireGuard は、バックからだけ受け付けます
+
+sudo iptables -A INPUT -i wg0 -s 10.66.66.2 -p icmp -j ACCEPT
+sudo iptables -A INPUT -i wg0 -s 10.66.66.2 -p tcp --dport 22 -j ACCEPT
+ping と SSH は、バックから WireGuard 経由で来たものだけを許可
+
+sudo iptables -A INPUT -s 192.168.110.1 -p icmp -j ACCEPT
+sudo iptables -A INPUT -s 192.168.110.1 -p tcp --dport 22 -j ACCEPT
+ホスト（Ubuntu）からの ping と SSH を許可
+
+nat
+sudo sysctl -w net.ipv4.ip_forward=1
+フロントが通信を中継できるようにします。これがないと、自分宛て以外の通信は捨てられます。
+
+sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 80  -j DNAT --to-destination 10.66.66.2:80
+sudo iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 443 -j DNAT --to-destination 10.66.66.2:443
+DNAT（宛先の書き換え）です。80 番に来たらバックの 80 番へ、443 番に来たらバックの 443 番へ、宛先を変えます。宛先が 10.66.66.2 になるので、WireGuard の AllowedIPs に当てはまり、自動的にトンネルに入ります。
+
+sudo iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE
+MASQUERADE（送信元の書き換え）です。トンネルに出すときに、送信元をフロントのトンネルIP（10.66.66.1）に変えます。こうしないと、バックは返事をビクティムに直接返そうとして、通信が成り立ちません。
+
+filter（FORWARD）
+
+sudo iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+sudo iptables -I FORWARD 2 -i eth0 -o wg0 -d 10.66.66.2 -p tcp -m multiport --dports 80,443 -m conntrack --ctstate DNAT -j ACCEPT
+sudo iptables -A FORWARD -i eth0 -o wg0 -j DROP
+返事は通します。
+上で DNAT した 80/443 の通信だけを、トンネルへ通します。
+それ以外がトンネルへ流れるのは止めます。
+
+-A（末尾に追加）ではなく -I（先頭に挿入）を使っているのは、中で動いている Docker が FORWARD に自分のルールを入れているためです。そのルールより前に置く必要があります。
+
+
+バック [srv3]：filter（INPUT）
+sudo iptables -P INPUT DROP
+sudo iptables -A INPUT -i lo -j ACCEPT
+sudo iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+基本は拒否、自分自身との通信と、返事は許可します。
+
+sudo iptables -A INPUT -i eth0 -p udp --dport 51820 -s 192.168.110.12 -j ACCEPT
+WireGuard は、フロントからだけ受け付けます。
+
+sudo iptables -A INPUT -i wg0 -s 10.66.66.1 -p tcp -m multiport --dports 80,443 -j ACCEPT
+トンネル経由でフロントから来た 80/443 を、そのまま受けます。
+
+sudo iptables -A INPUT -i wg0 -s 10.66.66.1 -p icmp -j ACCEPT
+フロントからの ping を受けます（トンネル経由のみ）。
+
+sudo iptables -A INPUT -s 192.168.110.1 -p icmp -j ACCEPT
+sudo iptables -A INPUT -s 192.168.110.1 -p tcp --dport 22 -j ACCEPT
+ホストからの ping と SSH を受けます。
