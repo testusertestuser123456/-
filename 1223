@@ -118,3 +118,27 @@ COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 CMD ["/entrypoint.sh"]
 
+
+
+entrypoint.sh
+
+#!/bin/bash
+# ---- SSH ----
+ssh-keygen -A >/dev/null 2>&1                # ホスト鍵は台ごとに起動時に作る
+[ -n "$LAB_PASSWORD" ] && echo "lab:$LAB_PASSWORD" | chpasswd
+if [ -f /lab-ssh/id_ed25519 ]; then         # 共通鍵を配る → 6台間で鍵ログインできる
+  for h in /root /home/lab; do
+    mkdir -p $h/.ssh
+    cp /lab-ssh/id_ed25519 /lab-ssh/id_ed25519.pub $h/.ssh/
+    cp /lab-ssh/id_ed25519.pub $h/.ssh/authorized_keys
+    printf 'Host srv* 192.168.110.*\n  StrictHostKeyChecking accept-new\n' > $h/.ssh/config
+    chmod 700 $h/.ssh; chmod 600 $h/.ssh/*
+  done
+  chown -R lab:lab /home/lab/.ssh
+fi
+mkdir -p /run/sshd && /usr/sbin/sshd
+# ---- Docker（中のDocker）----
+dockerd > /var/log/dockerd.log 2>&1 &
+for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
+echo "$(hostname): ssh + docker ready"
+exec sleep infinity
