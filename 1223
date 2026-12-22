@@ -92,3 +92,29 @@ done
 echo; echo "結果: OK=$OK NG=$NG"
 
 
+
+Dockerfile
+
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+# 基本コマンド + Docker + vim + SSH(クライアント/サーバ)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      docker.io docker-compose-v2 \
+      vim openssh-server openssh-client sudo \
+      iproute2 iputils-ping traceroute curl wget net-tools dnsutils tcpdump \
+      netcat-openbsd iptables less procps lsof tree jq unzip git \
+      ca-certificates bash-completion \
+    && rm -rf /var/lib/apt/lists/*
+# 作業用ユーザ lab（sudo と docker が使える）
+RUN useradd -m -s /bin/bash lab \
+    && usermod -aG sudo,docker lab \
+    && echo 'lab ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/lab && chmod 440 /etc/sudoers.d/lab
+# SSHサーバ設定：rootは鍵のみ、labはパスワードでも可
+RUN mkdir -p /run/sshd \
+    && sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config \
+    && sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config \
+    && rm -f /etc/ssh/ssh_host_*
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+CMD ["/entrypoint.sh"]
+
