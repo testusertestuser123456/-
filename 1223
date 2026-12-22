@@ -172,3 +172,26 @@ echo
 echo "次: sudo ./check.sh"
 
 
+read
+
+# 6台ラボ（srv1〜srv6）
+
+| 名前 | IP | 他PCからSSH |
+|---|---|---|
+| srv1 | 192.168.110.11 | ssh -p 2211 lab@<UbuntuのIP> |
+| srv2 | 192.168.110.12 | 〃 2212 |
+| srv3 | 192.168.110.13 | 〃 2213 |
+| srv4 | 192.168.110.14 | 〃 2214 |
+| srv5 | 192.168.110.15 | 〃 2215 |
+| srv6 | 192.168.110.16 | 〃 2216 |
+
+前回の3台（node1〜3 / 192.168.100.x / lab-node）とは名前・ネットワーク・イメージ・データ置き場がすべて別。
+
+入っているもの：基本コマンド（ip, ping, traceroute, curl, wget, dig, ss, netstat, tcpdump, nc, iptables, lsof, tree, jq, git など）、Docker + docker compose、vim、SSHクライアント/サーバ、sudo
+ユーザ：lab（sudo・docker可、パスワードは .env）、root
+
+    sudo ./setup.sh     # 起動（初回はビルドで数分）
+    sudo ./check.sh     # 確認
+    sudo docker exec -it -u lab srv1 bash   # 中に入る
+    sudo docker compose down                # 停止（中のDockerデータは残る）
+    sudo docker compose down -v             # 完全に削除
