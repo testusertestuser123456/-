@@ -71,3 +71,24 @@ volumes:
   srv6-docker:
 
 
+check.sh
+
+#!/bin/sh
+# 6台の動作確認（Ubuntuで sudo ./check.sh）
+OK=0; NG=0
+r() { if [ "$2" = 0 ]; then printf '✅'; OK=$((OK+1)); else printf '❌'; NG=$((NG+1)); fi; printf ' %s\n' "$1"; }
+for i in 1 2 3 4 5 6; do
+  S=srv$i; echo "== $S (192.168.110.1$i)"
+  docker exec $S sh -c 'for j in 1 2 3 4 5 6; do ping -c1 -W1 192.168.110.1$j >/dev/null || exit 1; done'; r "6台全部にping" $?
+  docker exec $S sh -c 'for j in 1 2 3 4 5 6; do ping -c1 -W1 srv$j >/dev/null || exit 1; done';           r "名前(srv1〜6)でping" $?
+  docker exec -u lab $S docker info >/dev/null 2>&1;  r "labでdockerが使える" $?
+  docker exec -u lab $S sudo -n true 2>/dev/null;      r "labでsudoが使える" $?
+  docker exec $S vim --version >/dev/null 2>&1;        r "vimがある" $?
+  docker exec $S sh -c 'ss -tln | grep -q ":22 "';     r "SSHサーバが22番で待受" $?
+  N=$([ $i = 6 ] && echo 1 || echo $((i+1)))
+  H=$(docker exec -u lab $S ssh -o BatchMode=yes -o ConnectTimeout=3 srv$N hostname 2>/dev/null)
+  [ "$H" = "srv$N" ]; r "SSHクライアント: $S → srv$N に鍵でログイン" $?
+done
+echo; echo "結果: OK=$OK NG=$NG"
+
+
