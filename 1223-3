@@ -4,3 +4,122 @@ WireGuard をつなぐ（フロントとバック）
 フロントの準備（ポートノックと転送）
 ビクティムからノックして送信し、検証する
 
+
+WireGuard をつなぐ
+
+ホストでダウンロード
+sudo modprobe wireguard
+
+Docker
+sudo apt update && sudo apt install -y wireguard-tools　
+
+鍵を作る
+sudo mkdir -p /etc/wireguard
+sudo sh -c 'cd /etc/wireguard && umask 077 && wg genkey | tee privatekey | wg pubkey > publickey'
+sudo cat /etc/wireguard/publickey
+
+
+設定ファイル
+フロント
+BACK_PUB='ここにsrv3の公開鍵'
+sudo tee /etc/wireguard/wg0.conf > /dev/null <<EOF
+[Interface]
+Address    = 10.66.66.1/24
+ListenPort = 51820
+PrivateKey = $(sudo cat /etc/wireguard/privatekey)
+
+[Peer]
+PublicKey  = $BACK_PUB
+AllowedIPs = 10.66.66.2/32
+Endpoint   = 192.168.110.13:51820
+PersistentKeepalive = 25
+EOF
+
+バック
+FRONT_PUB='ここにsrv2の公開鍵'
+sudo tee /etc/wireguard/wg0.conf > /dev/null <<EOF
+[Interface]
+Address    = 10.66.66.2/24
+ListenPort = 51820
+PrivateKey = $(sudo cat /etc/wireguard/privatekey)
+
+[Peer]
+PublicKey  = $FRONT_PUB
+AllowedIPs = 10.66.66.1/32
+Endpoint   = 192.168.110.12:51820
+PersistentKeepalive = 25
+EOF
+
+Address：トンネルの中での自分の住所です。
+PublicKey、Endpoint：相手の公開鍵と、相手の実際の IP です。
+AllowedIPs：この宛先への通信だけをトンネルに入れます。
+
+
+
+起動と確認
+sudo wg-quick up wg0
+sudo wg show
+
+
+
+バックの準備
+iptables：トンネル経由のフロントからだけ受ける
+
+sudo iptables -A INPUT -i lo -j ACCEPT
+自分自身との通信を許可します。
+
+sudo iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+自分から始めた通信の返事を許可します。
+
+sudo iptables -A INPUT -i eth0 -p udp --dport 51820 -s 192.168.110.12 -j ACCEPT
+WireGuard は、フロントからだけ受け付けます。
+
+sudo iptables -A INPUT -i wg0 -s 10.66.66.1 -p tcp -m multiport --dports 80,443,8080,8443 -j ACCEPT
+トンネル（wg0）を通って、フロント（10.66.66.1）から来た 4 つのポートへの通信だけを受けます。
+
+sudo iptables -A INPUT -i wg0 -s 10.66.66.1 -p icmp -j ACCEPT
+sudo iptables -A INPUT -s 192.168.110.1 -p icmp -j ACCEPT
+sudo iptables -A INPUT -s 192.168.110.1 -p tcp --dport 22 -j ACCEPT
+ping はフロント（トンネル経由）とホストから、SSH はホストから受け付けます。
+
+sudo iptables -P INPUT DROP
+それ以外は全部拒否にします。許可のルールを入れ終わったあと、最後に実行してください。
+
+
+
+nc で 4 つのポートを待ち受ける
+for p in 80 443 8080 8443; do sudo sh -c "nc -lvnk $p > /tmp/nc-$p.log 2>&1 &"; done
+4 つのポートそれぞれで nc を裏側で起動し、届いた内容をポートごとのファイルに書き出します。
+-l：待ち受けます。
+-v：誰から接続が来たかを表示します（これが検証の決め手です）。
+-n：名前解決をしません。
+-k：1回接続を受けても終わらず、待ち受けを続けます。
+
+
+
+ss -tln | grep -E ':(80|443|8080|8443) '
+4 行表示されれば、4 つのポートで待ち受けています。
+tail -f /tmp/nc-*.log
+このターミナルは開いたままにしておきます。 届いた接続と内容が、ここにリアルタイムで表示されます。
+
+
+フロントの準備
+中継を有効にする
+
+sudo sysctl -w net.ipv4.ip_forward=1
+フロントが、自分宛てではない通信を中継できるようにします。
+
+
+INPUT：フロント自身を守る
+sudo iptables -A INPUT -i lo -j ACCEPT
+sudo iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+sudo iptables -A INPUT -i eth0 -p udp --dport 51820 -s 192.168.110.13 -j ACCEPT
+sudo iptables -A INPUT -i wg0 -s 10.66.66.2 -p icmp -j ACCEPT
+sudo iptables -A INPUT -s 192.168.110.1 -p icmp -j ACCEPT
+sudo iptables -A INPUT -s 192.168.110.1 -p tcp --dport 22 -j ACCEPT
+sudo iptables -P INPUT DROP
+自分自身、返事、バックからの WireGuard、バック（トンネル経由）とホストからの ping、ホストからの SSH だけを許可して、残りは拒否します。
+
+
+ポートノックの判定（mangle）
+
