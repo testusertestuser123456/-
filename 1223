@@ -1,0 +1,73 @@
+docker compose yml
+
+# 6台構成（前回の node1〜3 / 192.168.100.x とは別物）
+name: lab6
+
+networks:
+  lab6net:
+    ipam:
+      config:
+        - subnet: 192.168.110.0/24
+          gateway: 192.168.110.1
+
+x-srv: &srv
+  build: .
+  image: lab6-node
+  privileged: true                 # 中で Docker を動かすため
+  restart: unless-stopped
+  environment:
+    LAB_PASSWORD: ${LAB_PASSWORD}  # .env から読む
+
+services:
+  srv1:
+    <<: *srv
+    container_name: srv1
+    hostname: srv1
+    networks: { lab6net: { ipv4_address: 192.168.110.11 } }
+    ports: [ "2211:22" ]
+    volumes: [ ./ssh:/lab-ssh:ro, srv1-docker:/var/lib/docker ]
+  srv2:
+    <<: *srv
+    container_name: srv2
+    hostname: srv2
+    networks: { lab6net: { ipv4_address: 192.168.110.12 } }
+    ports: [ "2212:22" ]
+    volumes: [ ./ssh:/lab-ssh:ro, srv2-docker:/var/lib/docker ]
+  srv3:
+    <<: *srv
+    container_name: srv3
+    hostname: srv3
+    networks: { lab6net: { ipv4_address: 192.168.110.13 } }
+    ports: [ "2213:22" ]
+    volumes: [ ./ssh:/lab-ssh:ro, srv3-docker:/var/lib/docker ]
+  srv4:
+    <<: *srv
+    container_name: srv4
+    hostname: srv4
+    networks: { lab6net: { ipv4_address: 192.168.110.14 } }
+    ports: [ "2214:22" ]
+    volumes: [ ./ssh:/lab-ssh:ro, srv4-docker:/var/lib/docker ]
+  srv5:
+    <<: *srv
+    container_name: srv5
+    hostname: srv5
+    networks: { lab6net: { ipv4_address: 192.168.110.15 } }
+    ports: [ "2215:22" ]
+    volumes: [ ./ssh:/lab-ssh:ro, srv5-docker:/var/lib/docker ]
+  srv6:
+    <<: *srv
+    container_name: srv6
+    hostname: srv6
+    networks: { lab6net: { ipv4_address: 192.168.110.16 } }
+    ports: [ "2216:22" ]
+    volumes: [ ./ssh:/lab-ssh:ro, srv6-docker:/var/lib/docker ]
+
+volumes:
+  srv1-docker:
+  srv2-docker:
+  srv3-docker:
+  srv4-docker:
+  srv5-docker:
+  srv6-docker:
+
+
