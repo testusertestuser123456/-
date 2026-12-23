@@ -7,3 +7,84 @@ services:
     # 2から接続させたいときだけ有効にする
     # ports:
     #   - "8080:80"
+
+
+
+ここから
+
+鍵をつくる　victimではない端末　kaliで
+
+鍵を作り、公開鍵を表示
+ssh-keygen -t ed25519 -f ~/.ssh/shared_key -C shared
+cat ~/.ssh/shared_key.pub
+
+表示されたssh-ed25519 ... sharedの1行をコピーします。
+
+
+コンテナを立てる　victim
+
+mkdir -p ~/work
+cd ~/work
+
+
+公開鍵を登録
+PASTE_PUBLIC_KEY_HEREを、コピーした1行に置き換えます（'は残す）。
+
+echo 'PASTE_PUBLIC_KEY_HERE' > authorized_keys
+
+
+Dockerfileを作ります
+cat > Dockerfile <<'EOF'
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y openssh-server sudo iputils-ping && mkdir -p /run/sshd
+RUN useradd -m -s /bin/bash -G sudo kx7mq2vd
+RUN install -d -m 700 -o kx7mq2vd -g kx7mq2vd /home/kx7mq2vd/.ssh
+COPY --chown=kx7mq2vd:kx7mq2vd --chmod=600 authorized_keys /home/kx7mq2vd/.ssh/authorized_keys
+RUN printf 'PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n' > /etc/ssh/sshd_config.d/00-custom.conf
+CMD ["sh", "-c", "echo \"kx7mq2vd:$SUDO_PASSWORD\" | chpasswd && unset SUDO_PASSWORD && exec /usr/sbin/sshd -D -e"]
+EOF
+
+
+
+docker-compose.yml
+cat > docker-compose.yml <<'EOF'
+services:
+  ubuntu:
+    build: .
+    container_name: test
+    restart: unless-stopped
+    environment:
+      SUDO_PASSWORD: ${SUDO_PASSWORD:?Please set SUDO_PASSWORD in .env}
+    ports:
+      - "2222:22"
+EOF
+
+
+
+.envを作ります。パスワードは自動で決まります。
+
+echo "SUDO_PASSWORD=$(openssl rand -hex 12)" > .env
+cat .env
+
+=の後ろは、ログイン後にsudoを使うときだけ必要なパスワードです。
+
+
+起動
+docker rm -f test
+docker compose up -d --build
+docker compose ps
+
+
+
+
+作ったkaliからログイン
+ssh -i ~/.ssh/shared_key -p 2222 kx7mq2vd@192.16.35.132
+
+
+
+別のユーザからログイン
+~/.ssh/shared_key（.pubが付かないほう）を、USBメモリなどで3の~/.ssh/にコピーします
+
+
+chmod 600 ~/.ssh/shared_key
+ssh -i ~/.ssh/shared_key -p 2222 kx7mq2vd@192.16.35.132
