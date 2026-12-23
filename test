@@ -88,3 +88,122 @@ ssh -i ~/.ssh/shared_key -p 2222 kx7mq2vd@192.16.35.132
 
 chmod 600 ~/.ssh/shared_key
 ssh -i ~/.ssh/shared_key -p 2222 kx7mq2vd@192.16.35.132
+
+
+
+
+ししゃ
+
+
+【2で】鍵を用意する
+手順1. すでにshared_keyがある場合は、2行目だけ実行します。
+ssh-keygen -t ed25519 -f ~/.ssh/shared_key -C shared
+cat ~/.ssh/shared_key.pub
+表示された1行をコピーします。
+【1で】コンテナを立てる
+手順2. フォルダを用意し、22番のログがあるか確認します。
+mkdir -p ~/ssh-test
+cd ~/ssh-test
+rm -f compose.yaml .env
+sudo ls -l /var/log/auth.log
+最後の行で「ない」と出たら、ここで止めて1のOS名を教えてください。
+手順3. 公開鍵を登録します（'は残す）。
+echo 'PASTE_PUBLIC_KEY_HERE' > authorized_keys
+手順4. SSHの設定を作ります。ここから手順8までは、枠ごとにまとめて貼り付けて実行します。
+cat > sshd.conf <<'EOF'
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+DisableForwarding yes
+LogLevel VERBOSE
+ForceCommand /usr/local/bin/showlog.sh
+EOF
+手順5. Webの設定を作ります。
+cat > web.conf <<'EOF'
+log_format watch '$time_iso8601 [WEB] $remote_addr $scheme "$request" $status "$http_user_agent"';
+server {
+    listen 80 default_server;
+    listen 443 ssl default_server;
+    ssl_certificate /etc/nginx/test.crt;
+    ssl_certificate_key /etc/nginx/test.key;
+    access_log /var/log/watch/all.log watch;
+    error_log /var/log/watch/all.log info;
+    default_type text/plain;
+    location = / { return 200 "test\n"; }
+    location / { return 404; }
+}
+EOF
+手順6. 起動用とログ表示用のスクリプトを作ります。
+cat > start.sh <<'EOF'
+#!/bin/bash
+LOG=/var/log/watch/all.log
+mkdir -p /var/log/watch
+touch "$LOG"
+chown root:kx7mq2vd "$LOG"
+chmod 640 "$LOG"
+nginx || exit 1
+tail -n 0 -F /host/log/auth.log 2>/dev/null | grep --line-buffered sshd | sed -u 's/^/[HOST22] /' >> "$LOG" &
+/usr/sbin/sshd -D -e 2>&1 | while IFS= read -r line; do
+  printf '%s [SSH] %s\n' "$(date -Is)" "$line"
+done >> "$LOG"
+EOF
+
+cat > showlog.sh <<'EOF'
+#!/bin/bash
+tail -n 100 -F /var/log/watch/all.log | LC_ALL=C sed -u 's/[^[:print:]]//g'
+EOF
+手順7. Dockerfileを作ります。
+cat > Dockerfile <<'EOF'
+FROM ubuntu:24.04
+ENV TZ=Asia/Tokyo
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server nginx openssl tzdata && mkdir -p /run/sshd && rm -f /etc/nginx/sites-enabled/default
+RUN useradd -m -s /bin/bash -p '*' kx7mq2vd
+RUN install -d -m 700 -o kx7mq2vd -g kx7mq2vd /home/kx7mq2vd/.ssh
+RUN openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=192.16.35.132" -addext "subjectAltName=IP:192.16.35.132" -keyout /etc/nginx/test.key -out /etc/nginx/test.crt
+COPY --chown=kx7mq2vd:kx7mq2vd --chmod=600 authorized_keys /home/kx7mq2vd/.ssh/authorized_keys
+COPY sshd.conf /etc/ssh/sshd_config.d/00-custom.conf
+COPY web.conf /etc/nginx/conf.d/web.conf
+COPY --chmod=755 start.sh showlog.sh /usr/local/bin/
+CMD ["/usr/local/bin/start.sh"]
+EOF
+手順8. docker-compose.ymlを作ります。
+cat > docker-compose.yml <<'EOF'
+services:
+  ubuntu:
+    build: .
+    container_name: test
+    init: true
+    restart: unless-stopped
+    ports:
+      - "2222:22"
+      - "80:80"
+      - "443:443"
+    volumes:
+      - logs:/var/log/watch
+      - /var/log:/host/log:ro
+volumes:
+  logs:
+EOF
+手順9. 起動します。古いtestは消えます。「ない」というエラーは無視して構いません。
+docker rm -f test
+docker compose up -d --build
+docker compose ps
+Upと出れば成功です。
+【2で】ログを見る
+手順10. 初回はyesと入力します。
+ssh-keygen -R "[192.16.35.132]:2222"
+ssh -i ~/.ssh/shared_key -p 2222 kx7mq2vd@192.16.35.132
+ログが流れ始めます。終了はCtrl+Cです。
+手順11. 2で別の画面を開き、アクセスしてみます。
+curl http://192.16.35.132
+curl -k https://192.16.35.132
+ssh dummy@192.16.35.132
+上の2つはtestと返ります。3つ目は22番の確認用なので、ログインできなくて構いません（Ctrl+Cで中止）。手順10の画面に[WEB]と[HOST22]の行が増えれば完成です。
+【3で】ログを見る
+手順12. 2の~/.ssh/shared_keyを3の~/.ssh/にコピーして、実行します。
+chmod 600 ~/.ssh/shared_key
+ssh-keygen -R "[192.16.35.132]:2222"
+ssh -i ~/.ssh/shared_key -p 2222 kx7mq2vd@192.16.35.132
+この鍵を持つ人は全員、1本体への接続元IPやログイン名も見られます。
+この手順は私の側では未実行です。止まったら、手順の番号とエラーを送ってください。
