@@ -1,0 +1,9 @@
+services:
+  ubuntu:
+    image: ubuntu:24.04
+    container_name: test
+    command: sleep infinity
+    restart: unless-stopped
+    # 2から接続させたいときだけ有効にする
+    # ports:
+    #   - "8080:80"
