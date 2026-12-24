@@ -1,0 +1,53 @@
+1. 構成
+コンテナは test-server の1つだけです。
+ポート
+役割
+80 / 443
+Web
+22
+ホストのSSHがあればそのまま。なければ記録専用SSH
+2222
+ログを見るSSH（鍵のみ）
+ホストで使うのはこのポートだけで、ほかのポートは通信を見て記録するだけです。
+2. ファイル
+実行した場所/
+├── setup.sh
+└── test-server/
+    ├── maint_key   ログを見るSSHの鍵
+    ├── www/        Webページ（編集できます）
+    ├── logs/       ログ
+    ├── config/     SSHユーザ名
+    ├── certs/      HTTPSの証明書
+    ├── hostkeys/   SSHサーバ側の鍵
+    └── その他の設定ファイル
+3. 手順
+ホストのSSHを確認します。:22 の行が出れば起動中です。
+sudo ss -ltnp | grep -E ':(22|80|443|2222) '
+80、443、2222の行が出たら、すでに使用中です。2222は手順2で変えられます。
+実行します。
+sudo bash setup.sh サーバのIP
+ポートとログ容量（MB）も変えられます。省略すると2222と20MBです。
+sudo bash setup.sh サーバのIP 2223 50
+最後に表示される ssh -t -i ... を実行すると、ログが流れ始めます。Ctrl+Cで止まります。別のPCから見るときは、maint_key をコピーして使います。
+ufwを使っている場合は、80、443、2222を sudo ufw allow 80/tcp のように開けてください。
+4. 点検方法
+サーバで
+sudo docker ps
+sudo docker logs --tail 20 test-server
+sudo du -sh test-server/logs
+test-server が Up なら正常です。
+別のPCで（ログを流したまま実行）
+curl http://サーバのIP
+curl -k https://サーバのIP
+nmap サーバのIP
+ssh ホストのユーザ名@サーバのIP
+curl → WEB の行
+nmap → PORT SCAN STARTED と FINISHED の行
+ssh → いつもどおりホストに入れれば、影響なし
+5. ログの容量
+上限（20MB）に達する前に、古いものから自動で消えます。これとは別に、Docker自身のログが最大30MBあります。
+6. 全部削除
+sudo docker rm -f test-server
+sudo docker rmi test-server
+sudo rm -rf test-server
+
