@@ -1,0 +1,241 @@
+
+
+setup.sh
+
+
+#!/bin/bash
+set -euo pipefail
+umask 022
+cd "$(dirname "$(readlink -f "$0")")"
+
+SEQUENCE=80,443,80,443,53,80
+SEQ_TIMEOUT=60
+PORTS=80,443,8080,8443
+OPEN_SECONDS=90
+
+DIR=knocklog
+KEY=$DIR/keys/knocklog_key
+FW=/usr/local/sbin/knock-web-fw
+CONF=/etc/knock-web.conf
+LOGDIR=/var/log/knock-web
+UNITS=/etc/systemd/system
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+usage() {
+    echo "Usage: sudo ./knock-setup.sh HOST_IP [LOG_PORT]"
+    echo "       sudo ./knock-setup.sh remove"
+    exit 1
+}
+
+(( $# >= 1 && $# <= 2 )) || usage
+(( EUID == 0 )) || die "run with sudo"
+
+if [[ $1 == remove ]]; then
+    [[ ! -f $DIR/docker-compose.yml ]] || docker compose -f $DIR/docker-compose.yml down --rmi all
+    systemctl disable --now knock-web.service knock-web-fw.service 2>/dev/null || true
+    rm -f $UNITS/knock-web.service $UNITS/knock-web-fw.service $FW $CONF /etc/logrotate.d/knock-web
+    systemctl daemon-reload
+    rm -rf $LOGDIR $DIR
+    echo "Removed"
+    exit 0
+fi
+
+HOST_IP=$1
+LOG_PORT=${2:-2222}
+[[ $HOST_IP =~ ^[0-9]+(\.[0-9]+){3}$ ]] || usage
+[[ $LOG_PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( LOG_PORT <= 65535 )) || usage
+[[ ",$PORTS," != *",$LOG_PORT,"* ]] || die "port $LOG_PORT is protected by the knock"
+IF=$(ip -4 -o addr | awk -v ip="$HOST_IP" '{ split($4, a, "/"); if (a[1] == ip) { print $2; exit } }')
+[[ -n $IF ]] || die "$HOST_IP is not an IP address of this machine"
+docker compose version >/dev/null 2>&1 || die "docker compose is not available"
+
+[[ ! -f $DIR/docker-compose.yml ]] || docker compose -f $DIR/docker-compose.yml down
+[[ -z $(ss -ltnH "sport = :$LOG_PORT") ]] || die "port $LOG_PORT is already in use, choose another LOG_PORT"
+
+apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y knockd ipset iptables openssh-client
+
+cat > $FW <<EOF
+#!/bin/sh
+P="-p tcp -m multiport --dports $PORTS"
+
+down() {
+    for t in iptables ip6tables; do
+        while \$t -w -t mangle -D PREROUTING -i $IF \$P -m addrtype --dst-type LOCAL -j KNOCK_WEB 2>/dev/null; do :; done
+        \$t -w -t mangle -F KNOCK_WEB 2>/dev/null
+        \$t -w -t mangle -X KNOCK_WEB 2>/dev/null
+    done
+    while iptables -w -D INPUT -i $IF \$P -m set --match-set knock_web src -j ACCEPT 2>/dev/null; do :; done
+    ipset destroy knock_web 2>/dev/null
+    return 0
+}
+
+up() {
+    set -e
+    ipset create knock_web hash:ip timeout $OPEN_SECONDS
+    for t in iptables ip6tables; do
+        \$t -w -t mangle -N KNOCK_WEB
+        \$t -w -t mangle -A KNOCK_WEB -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+        [ \$t = ip6tables ] || iptables -w -t mangle -A KNOCK_WEB -m set --match-set knock_web src -j RETURN
+        \$t -w -t mangle -A KNOCK_WEB -j DROP
+        \$t -w -t mangle -I PREROUTING -i $IF \$P -m addrtype --dst-type LOCAL -j KNOCK_WEB
+    done
+    iptables -w -I INPUT -i $IF \$P -m set --match-set knock_web src -j ACCEPT
+}
+
+case "\$1" in
+    up) down; up ;;
+    down) down ;;
+esac
+EOF
+chmod 755 $FW
+
+cat > $CONF <<EOF
+[options]
+    LogFile = $LOGDIR/knock.log
+
+[WEB]
+    sequence      = $SEQUENCE
+    seq_timeout   = $SEQ_TIMEOUT
+    tcpflags      = syn
+    start_command = /usr/sbin/ipset add knock_web %IP% -exist
+EOF
+chmod 600 $CONF
+
+cat > $UNITS/knock-web-fw.service <<EOF
+[Unit]
+Description=Firewall for knock-protected ports
+Wants=network-pre.target
+Before=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$FW up
+ExecStop=$FW down
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > $UNITS/knock-web.service <<EOF
+[Unit]
+Description=Port knocking for web ports
+Requires=knock-web-fw.service
+After=knock-web-fw.service network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/sbin/knockd -i $IF -c $CONF
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+mkdir -p $LOGDIR
+touch $LOGDIR/knock.log
+chmod 755 $LOGDIR
+chmod 644 $LOGDIR/knock.log
+
+cat > /etc/logrotate.d/knock-web <<EOF
+$LOGDIR/knock.log {
+    weekly
+    rotate 4
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+
+systemctl daemon-reload
+systemctl enable knock-web-fw.service knock-web.service
+systemctl restart knock-web-fw.service
+systemctl restart knock-web.service
+
+mkdir -p $DIR/keys
+chmod 700 $DIR/keys
+[[ -f $KEY ]] || ssh-keygen -q -t ed25519 -N '' -C knocklog -f $KEY
+echo "$(ssh-keygen -y -f $KEY | cut -d' ' -f1,2) knocklog" > $DIR/authorized_keys
+
+rand_user() {
+    local first=abcdefghijklmnopqrstuvwxyz all=abcdefghijklmnopqrstuvwxyz0123456789 name="" n
+    for n in $(od -An -tu4 -N48 /dev/urandom); do
+        if [[ -z $name ]]; then name=${first:n%26:1}; else name+=${all:n%36:1}; fi
+    done
+    echo "$name"
+}
+[[ -f $DIR/user.txt ]] || rand_user > $DIR/user.txt
+chmod 600 $DIR/user.txt
+LOG_USER=$(< $DIR/user.txt)
+[[ $LOG_USER =~ ^[a-z][a-z0-9]{11}$ ]] || die "$DIR/user.txt is invalid. Delete it and run again"
+
+cat > $DIR/Dockerfile <<'EOF'
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server
+RUN mkdir -p /run/sshd
+COPY sshd_config /etc/ssh/sshd_config
+COPY view.sh /usr/local/bin/view.sh
+RUN chmod 755 /usr/local/bin/view.sh
+ARG LOG_USER
+RUN useradd -m -s /bin/sh -p '*' "$LOG_USER" && echo "AllowUsers $LOG_USER" >> /etc/ssh/sshd_config
+CMD ["/usr/sbin/sshd", "-D", "-e"]
+EOF
+
+cat > $DIR/sshd_config <<'EOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthorizedKeysFile /etc/ssh/log_keys
+StrictModes no
+DisableForwarding yes
+ForceCommand /usr/local/bin/view.sh
+EOF
+
+STEPS=$(tr ',' '\n' <<< "$SEQUENCE" | wc -l)
+cat > $DIR/view.sh <<EOF
+#!/bin/sh
+echo "TIME              CLIENT           RESULT"
+echo "--------------------------------------------------"
+tail -n 100 -F /logs/knock.log | awk -W interactive '
+/: WEB: (Stage|OPEN|sequence timeout)/ {
+    time = substr(\$1, 2) " " substr(\$2, 1, 5)
+    ip = \$3
+    sub(/:\$/, "", ip)
+    if (/OPEN SESAME/) result = "OPEN $OPEN_SECONDS sec ($PORTS)"
+    else if (/timeout/) result = "TIMEOUT"
+    else result = "knock " \$NF "/$STEPS"
+    printf "%s  %-15s  %s\n", time, ip, result
+}'
+EOF
+
+cat > $DIR/docker-compose.yml <<EOF
+services:
+  knock-log:
+    build:
+      context: .
+      args:
+        LOG_USER: $LOG_USER
+    restart: unless-stopped
+    ports:
+      - "$HOST_IP:$LOG_PORT:22"
+    volumes:
+      - ./authorized_keys:/etc/ssh/log_keys:ro
+      - $LOGDIR:/logs:ro
+EOF
+
+[[ -z ${SUDO_USER:-} ]] || chown -R "$SUDO_USER:" $DIR
+docker compose -f $DIR/docker-compose.yml up -d --build --force-recreate
+
+sleep 2
+systemctl is-active --quiet knock-web-fw.service || die "firewall is not running: journalctl -u knock-web-fw"
+systemctl is-active --quiet knock-web.service || die "knockd is not running: journalctl -u knock-web"
+
+cat <<EOF
+
+Knock:        knock -d 300 $HOST_IP 53 53 ${SEQUENCE//,/ }
+Opens:        $PORTS for $OPEN_SECONDS sec
+Key to share: $PWD/$KEY
+Knock log:    ssh -i knocklog_key -p $LOG_PORT $LOG_USER@$HOST_IP
+EOF
