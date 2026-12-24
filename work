@@ -1,3 +1,64 @@
+できるファイル
+実行した場所/
+├── setup.sh
+└── work/
+    ├── work_key    SSHの鍵（これで入ります）
+    ├── home/       コンテナ内のホーム
+    ├── config/     ユーザ名と公開鍵
+    ├── hostkeys/   SSHサーバ側の鍵
+    └── その他の設定ファイル
+3. 手順
+① victim版を作っていた場合だけ、先に消す（victimを実行した場所で。鍵とホームの中身も消えます）
+sudo docker rm -f victim
+sudo docker rmi victim
+sudo rm -rf victim
+② 専用フォルダに setup.sh を置いて実行する
+sudo bash setup.sh ホストのIP
+2222が使用中なら、ポートを変えます。
+sudo bash setup.sh ホストのIP 2224
+③ 最後に表示されたコマンドで入る
+ssh -i /実行した場所/work/work_key -p 2222 ランダムなユーザ名@ホストのIP
+別のPCから入るときは、work_key をそのPCにコピーし、chmod 600 work_key をしてから、-i の後ろをコピー先の場所に変えます。
+4. 中でできること
+curl、wget、git、vim、python3、gcc、ping、digなどが最初から使えます。
+sudoはパスワードなしで使えます。
+足りないものは sudo apt update && sudo apt install 名前 で追加します。
+5. 点検方法
+ホストで
+sudo docker ps
+sudo docker logs --tail 20 work
+work が Up なら正常です。ログには、誰がどのIPから入ったかが出ます。
+ユーザ名を忘れたとき（setup.sh を実行した場所で）
+sudo cat work/config/user
+6. 消えるもの、残るもの
+
+再起動
+setup.sh を再実行
+ホームのファイル
+残る
+残る
+ユーザ名と鍵
+残る
+残る
+aptで入れたもの
+残る
+消える
+7. 全部削除（setup.sh を実行した場所で）
+sudo docker rm -f work
+sudo docker rmi work
+sudo rm -rf work
+
+
+
+
+
+
+
+
+
+
+
+
 setup.sh
 
 
