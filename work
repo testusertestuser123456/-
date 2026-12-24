@@ -1,0 +1,108 @@
+setup.sh
+
+
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+IP=${1:-}
+SSH_PORT=${2:-2222}
+DIR=$PWD/work
+NAME=work
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+[[ "$IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
+  || die "Usage: sudo bash setup.sh SERVER_IP [SSH_PORT]"
+[[ "$SSH_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$SSH_PORT" -le 65535 ] || die "Invalid port: $SSH_PORT"
+[ "$(id -u)" = 0 ] || die "Run this script with sudo"
+for c in docker openssl ssh-keygen ss; do
+  command -v "$c" >/dev/null || die "$c is not installed"
+done
+docker info >/dev/null 2>&1 || die "Docker is not running"
+
+mkdir -p "$DIR"/{config,hostkeys,home}
+cd "$DIR"
+
+[ -s config/user ] || echo "w$(openssl rand -hex 10)" > config/user
+[ -f work_key ] || ssh-keygen -q -t ed25519 -N '' -C work -f work_key
+cp work_key.pub config/authorized_keys
+[ -f hostkeys/key ] || ssh-keygen -q -t ed25519 -N '' -C host -f hostkeys/key
+
+cat > sshd_config <<'EOF'
+Port 22
+HostKey /hostkeys/key
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+UsePAM no
+AllowGroups work
+AuthorizedKeysFile /etc/ssh/work_keys
+X11Forwarding no
+PrintMotd no
+Subsystem sftp internal-sftp
+EOF
+
+cat > run.sh <<'EOF'
+#!/bin/bash
+set -e
+U=$(cat /config/user)
+id "$U" >/dev/null 2>&1 || useradd -m -u 1500 -s /bin/bash -G work -p '*' "$U"
+install -m 644 /config/authorized_keys /etc/ssh/work_keys
+mkdir -p /run/sshd
+exec /usr/sbin/sshd -D -e
+EOF
+
+cat > Dockerfile <<'EOF'
+FROM ubuntu:24.04
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      openssh-server openssh-client sudo ca-certificates curl wget git gnupg \
+      vim nano less man-db bash-completion tmux screen \
+      iproute2 iputils-ping net-tools dnsutils traceroute telnet netcat-openbsd tcpdump whois \
+      procps psmisc htop lsof strace file tree findutils \
+      zip unzip bzip2 xz-utils rsync jq bc cron python3 python3-pip python3-venv perl build-essential \
+ && rm -rf /etc/ssh/ssh_host_* /etc/update-motd.d/* \
+ && groupadd work \
+ && echo '%work ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/work \
+ && echo 'export LANG=C.UTF-8' > /etc/profile.d/lang.sh \
+ && chmod 644 /etc/profile.d/lang.sh
+COPY sshd_config /etc/ssh/sshd_config
+COPY run.sh /run.sh
+CMD ["bash", "/run.sh"]
+EOF
+printf 'config\nhostkeys\nhome\nwork_key*\n' > .dockerignore
+
+chmod 755 "$DIR" home
+
+docker build --network host -t "$NAME" .
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+if ss -Hltn | awk '{print $4}' | grep -q ":$SSH_PORT\$"; then
+  die "Port $SSH_PORT is already in use. Try: sudo bash setup.sh $IP 2224"
+fi
+
+TZ_MOUNT=()
+[ ! -f /etc/localtime ] || TZ_MOUNT=(-v /etc/localtime:/etc/localtime:ro)
+
+docker run -d --init --name "$NAME" --hostname "$NAME" --restart unless-stopped \
+  --log-opt max-size=10m --log-opt max-file=3 \
+  -p "$SSH_PORT:22" \
+  -v "$DIR/config:/config:ro" -v "$DIR/hostkeys:/hostkeys:ro" -v "$DIR/home:/home" \
+  "${TZ_MOUNT[@]}" "$NAME" >/dev/null
+
+sleep 3
+if [ "$(docker inspect -f '{{.State.Status}}{{.RestartCount}}' "$NAME")" != running0 ]; then
+  docker logs "$NAME" >&2
+  die "Failed to start. Check the log above"
+fi
+
+[ -z "${SUDO_UID:-}" ] || chown "$SUDO_UID:$SUDO_GID" "$DIR" work_key work_key.pub
+
+cat <<EOF
+
+========== Done ==========
+
+[SSH]
+ssh -i $(printf %q "$DIR/work_key") -p $SSH_PORT $(cat config/user)@$IP
+EOF
