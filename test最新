@@ -676,4 +676,53 @@ COPY --chmod=755 logs.py /usr/local/bin/logs
 RUN chmod 644 /etc/profile.d/logs.sh
 CMD ["bash", "/opt/run.sh"]
 EOF
-pri
+printf 'config\nhostkeys\ncerts\nwww\nlogs\nmaint_key*\n' > .dockerignore
+
+chmod 755 "$DIR" www logs
+chmod 644 www/index.html
+
+docker build --network host -t "$NAME" .
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+
+for p in 80 443 "$SSH_PORT"; do
+  if in_use "$p"; then die "Port $p is already in use on this server"; fi
+done
+TRAP=1
+if in_use 22; then TRAP=0; fi
+
+TZ_MOUNT=()
+[ ! -f /etc/localtime ] || TZ_MOUNT=(-v /etc/localtime:/etc/localtime:ro)
+
+docker run -d --init --name "$NAME" --restart unless-stopped --network host \
+  --log-opt max-size=10m --log-opt max-file=3 \
+  -e SSH_PORT="$SSH_PORT" -e LOG_MB="$LOG_MB" -e TRAP="$TRAP" -e PYTHONDONTWRITEBYTECODE=1 \
+  -v "$DIR/config:/config:ro" -v "$DIR/hostkeys:/hostkeys:ro" \
+  -v "$DIR/certs:/certs:ro" -v "$DIR/www:/www:ro" -v "$DIR/logs:/logs" \
+  "${TZ_MOUNT[@]}" "$NAME" >/dev/null
+
+sleep 4
+if [ "$(docker inspect -f '{{.State.Status}}{{.RestartCount}}' "$NAME")" != running0 ]; then
+  docker logs "$NAME" >&2
+  die "Failed to start. Check the log above"
+fi
+
+[ -z "${SUDO_UID:-}" ] || chown -R "$SUDO_UID:$SUDO_GID" "$DIR/www" maint_key maint_key.pub
+[ -z "${SUDO_UID:-}" ] || chown "$SUDO_UID:$SUDO_GID" "$DIR"
+
+cat <<EOF
+
+========== Done ==========
+
+[Web]
+http://$IP
+https://$IP
+
+[Live logs]
+ssh -t -i $(printf %q "$DIR/maint_key") -p $SSH_PORT $(cat config/s)@$IP
+EOF
+if [ "$TRAP" = 1 ]; then
+  echo; echo "Logs: up to $LOG_MB MB, oldest are deleted automatically"; echo "Port 22: test SSH is running. It records login attempts and never lets anyone in."
+else
+  echo; echo "Logs: up to $LOG_MB MB, oldest are deleted automatically"; echo "Port 22: already used by this server's own SSH. Connections and scans are recorded, usernames are not."
+fi
+
