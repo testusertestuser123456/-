@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Caddy リバースプロキシ検証環境
+#   bash setup.sh         ファイル作成 -> 起動 -> Via の確認
+#   bash setup.sh down    停止して、コンテナと証明書を削除
+set -euo pipefail
+
+cd "$(dirname "$0")"
+DIR="caddy-proxy-lab"
+
+die() { echo "エラー: $*" >&2; exit 1; }
+
+command -v docker >/dev/null || die "docker が見つかりません"
+command -v curl >/dev/null || die "curl が見つかりません"
+docker compose version >/dev/null 2>&1 || die "docker compose が使えません"
+docker info >/dev/null 2>&1 || die "Docker に接続できません。起動しているか、実行権限があるか確認してください"
+
+if [ "${1:-}" = "down" ]; then
+  [ -f "$DIR/compose.yaml" ] || die "$DIR がまだ作られていません"
+  cd "$DIR"
+  docker compose down -v
+  exit 0
+fi
+[ $# -eq 0 ] || die "使い方: bash setup.sh [down]"
+
+# 既にあるファイルは上書きしない(編集した内容を残すため)
+create() {
+  if [ -e "$1" ]; then
+    echo "そのまま使用: $1"
+    cat >/dev/null
+  else
+    cat >"$1"
+    echo "作成: $1"
+  fi
+}
+
+mkdir -p "$DIR/conf" "$DIR/site"
+cd "$DIR"
+
+create compose.yaml <<'EOF'
+name: caddy-proxy-lab
+
+services:
+  # 入口。外に公開するのはここだけ
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      # LANの別端末からスキャンする場合は "80:80" と "443:443" に変更
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+    volumes:
+      - ./conf:/etc/caddy:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      edge:
+        ipv4_address: 172.30.0.10
+      backend:
+    depends_on:
+      - web
+
+  # 内部サイト。内部ネットワークだけに接続
+  web:
+    image: nginx:alpine
+    restart: unless-stopped
+    volumes:
+      - ./site:/usr/share/nginx/html:ro
+    networks:
+      - backend
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  backend:
+    internal: true
+
+volumes:
+  caddy_data:
+  caddy_config:
+EOF
+
+create conf/Caddyfile <<'EOF'
+{
+	skip_install_trust
+	# IP直指定のアクセスはSNIが付かないため、使う証明書を決めておく
+	default_sni 127.0.0.1
+}
+
+# Caddyがレスポンスに Via: 1.1 Caddy を付ける
+(proxy) {
+	reverse_proxy web:80
+	log
+}
+
+:80 {
+	import proxy
+}
+
+localhost, 127.0.0.1, 172.30.0.10, :443 {
+	tls internal
+	import proxy
+}
+EOF
+
+create site/index.html <<'EOF'
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>内部サイト</title>
+</head>
+<body>
+  <h1>内部サイト</h1>
+  <p>このページは Caddy の内側にある nginx が返しています。</p>
+</body>
+</html>
+EOF
+
+# コンテナ内のユーザーが読めるようにする
+chmod 755 conf site
+chmod 644 conf/Caddyfile site/index.html
+
+echo "イメージを取得しています..."
+docker compose pull || echo "注意: 取得できなかったため、手元のイメージで続行します" >&2
+
+echo "起動しています..."
+docker compose up -d --force-recreate ||
+  die "起動に失敗しました。80 / 443番ポートや 172.30.0.0/24 が使用中でないか確認してください"
+
+check() {
+  local url="$1" headers via i
+  for i in $(seq 1 20); do
+    headers="$(curl -skI --noproxy '*' --max-time 3 "$url" || true)"
+    via="$(printf '%s\n' "$headers" | tr -d '\r' | grep -i '^via:.*caddy' || true)"
+    if [ -n "$via" ]; then
+      echo "OK  $url  ->  $via"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "NG  $url  ->  Via を確認できません" >&2
+  return 1
+}
+
+echo
+ok=1
+check http://127.0.0.1 || ok=0
+check https://127.0.0.1 || ok=0
+if [ "$ok" -ne 1 ]; then
+  docker compose logs --tail 20 >&2
+  die "確認に失敗しました。上のログを確認してください"
+fi
+
+cat <<'EOF'
+
+完了しました。スキャン例:
+  nmap -Pn -p 80,443 --script http-headers 127.0.0.1
+停止と削除:
+  bash setup.sh down
+EOF
