@@ -161,3 +161,27 @@ cat <<'EOF'
 停止と削除:
   bash setup.sh down
 EOF
+
+
+
+正確な番号の特定は難しいですが、Caddyが2.10以降かどうかは応答で見分けられます。
+Caddyを8バージョン（2.6.4〜2.11.2）、標準設定のリバースプロキシで動かして curl で比べた結果です。
+応答の特徴
+バージョン
+Via がなく、Server が2つ出る（Caddyと内側サーバー）
+2.6.4〜2.9.1
+Via: 1.1 Caddy が出て、Server は内側サーバーだけ
+2.10.0〜2.11.2
+今の環境は Via が出るので、2.10以降
+
+Caddyのバージョンを変えたいなら、caddy-proxy-lab/compose.yaml のこの1行です。
+    image: caddy:2
+2 は「2系の最新版」という意味なので、試したい番号に書き換えます。
+    image: caddy:2.9.1
+caddy-proxy-lab フォルダで反映して確認します。
+docker compose up -d
+docker compose exec caddy caddy version
+curl -I http://127.0.0.1
+2.9.1 にした場合: Via が消えて、Server が2つ出るはずです。
+2.10.2 にした場合: Via: 1.1 Caddy が出るはずです。
+
